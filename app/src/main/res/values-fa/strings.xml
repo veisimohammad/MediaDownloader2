@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">دانلودر رسانه</string>
+    <string name="notification_channel_downloads_name">دانلودهای رسانه</string>
+    <string name="notification_channel_downloads_desc">اعلان پیشرفت و وضعیت دانلودهای فعال</string>
+    <string name="notification_action_pause">توقف موقت</string>
+    <string name="notification_action_resume">ادامه</string>
+    <string name="notification_action_cancel">لغو</string>
+    <string name="notification_status_downloading">در حال دانلود…</string>
+    <string name="notification_status_merging">در حال ادغام بخش‌ها…</string>
+    <string name="notification_status_completed">دانلود تکمیل شد</string>
+    <string name="notification_status_failed">دانلود ناموفق بود</string>
+    <string name="notification_status_paused">متوقف شده</string>
+    <string name="notification_summary_active">دانلودهای فعال: %1$d</string>
+</resources>

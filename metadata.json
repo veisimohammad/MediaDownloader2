@@ -1,0 +1,6 @@
+{
+  "name": "Media Downloader",
+  "description": "Fast, RTL-first Persian & English Android media downloader with segmented HTTP/HTTPS downloads, HLS extraction, local audio/video muxing, and persistent queue recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
