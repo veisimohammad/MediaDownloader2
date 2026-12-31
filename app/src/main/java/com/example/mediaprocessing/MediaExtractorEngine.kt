@@ -196,6 +196,13 @@ class MediaExtractorEngine(
             readBodySafely(resp, 512 * 1024)
         }
 
+        if (containsEncryptionKeyTag(body)) {
+            return MetadataExtractionResult.Error(
+                DownloadErrorType.DRM_PROTECTED,
+                "Encrypted HLS playlist is not supported"
+            )
+        }
+
         if (body.contains("#EXT-X-STREAM-INF")) {
             val variants = parseHlsMasterPlaylist(body, url)
             if (variants.isEmpty()) {
@@ -419,6 +426,20 @@ class MediaExtractorEngine(
             return variants
         }
 
+        fun containsEncryptionKeyTag(content: String): Boolean =
+            content.lineSequence().map { it.trim() }.any { line ->
+                (line.startsWith("#EXT-X-KEY:", ignoreCase = true) ||
+                    line.startsWith("#EXT-X-SESSION-KEY:", ignoreCase = true)) &&
+                    isEncryptionKeyTag(line)
+            }
+
+        private fun isEncryptionKeyTag(line: String): Boolean {
+            val method = Regex("""(?:^|,)\\s*METHOD\\s*=\\s*([^,\\s]+)""", RegexOption.IGNORE_CASE)
+                .find(line)?.groupValues?.getOrNull(1)
+                ?: return true // Treat malformed key declarations as encrypted.
+            return !method.equals("NONE", ignoreCase = true)
+        }
+
         fun parseHlsMediaPlaylist(content: String, baseUrl: String): HlsMediaPlaylist {
             val lines = content.lineSequence().map { it.trim() }.toList()
             val segments = mutableListOf<String>()
@@ -427,8 +448,8 @@ class MediaExtractorEngine(
 
             for (line in lines) {
                 when {
-                    line.startsWith("#EXT-X-KEY:") && !line.contains("METHOD=NONE", ignoreCase = true) -> {
-                        encrypted = true
+                    line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
+                        if (isEncryptionKeyTag(line)) encrypted = true
                     }
                     line.startsWith("#EXTINF:") -> {
                         val secs = line.removePrefix("#EXTINF:").substringBefore(',').toDoubleOrNull()
