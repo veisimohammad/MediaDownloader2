@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout source
         uses: actions/checkout@v5
@@ -22,6 +22,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Cache Gradle dependencies
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -37,13 +42,45 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Run unit tests
+      - name: Run unit tests (retry transient repository failures)
         id: tests
-        run: ./gradlew --no-daemon testDebugUnitTest
+        shell: bash
+        run: |
+          set +e
+          for attempt in 1 2 3 4; do
+            echo "Unit test attempt ${attempt}/4"
+            ./gradlew --no-daemon --no-configuration-cache --max-workers=2 testDebugUnitTest
+            result=$?
+            if [ "$result" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              delay=$((attempt * 20))
+              echo "Gradle failed with exit code $result; retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          exit "$result"
 
-      - name: Build Debug APK
+      - name: Build Debug APK (retry transient repository failures)
         id: apk
-        run: ./gradlew --no-daemon assembleDebug
+        shell: bash
+        run: |
+          set +e
+          for attempt in 1 2 3 4; do
+            echo "APK build attempt ${attempt}/4"
+            ./gradlew --no-daemon --no-configuration-cache --max-workers=2 assembleDebug
+            result=$?
+            if [ "$result" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              delay=$((attempt * 20))
+              echo "Gradle failed with exit code $result; retrying in ${delay}s."
+              sleep "$delay"
+            fi
+          done
+          exit "$result"
 
       - name: Upload APK and test reports
         if: always() && steps.apk.outcome == 'success'
