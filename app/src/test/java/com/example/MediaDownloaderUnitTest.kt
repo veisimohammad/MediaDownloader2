@@ -98,6 +98,26 @@ class MediaDownloaderUnitTest {
     }
 
     @Test
+    fun `hls session encryption keys are rejected but METHOD NONE is allowed`() {
+        val encryptedMaster = """
+            #EXTM3U
+            #EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://sample"
+            #EXT-X-STREAM-INF:BANDWIDTH=1000000
+            variant.m3u8
+        """.trimIndent()
+        assertTrue(MediaExtractorEngine.containsEncryptionKeyTag(encryptedMaster))
+
+        val clearPlaylist = """
+            #EXTM3U
+            #EXT-X-KEY:METHOD=NONE
+            #EXTINF:4.0,
+            segment.ts
+        """.trimIndent()
+        assertFalse(MediaExtractorEngine.containsEncryptionKeyTag(clearPlaylist))
+        assertFalse(MediaExtractorEngine.parseHlsMediaPlaylist(clearPlaylist, "https://cdn.example.com/list.m3u8").isEncrypted)
+    }
+
+    @Test
     fun `filename detection prefers content disposition utf8 name`() {
         val name = MediaExtractorEngine.detectFileName(
             url = "https://example.com/dl?id=123",
