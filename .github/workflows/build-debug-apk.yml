@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - build/apk-20261231
-    paths:
-      - ".github/workflows/build-debug-apk.yml"
-      - "**"
   workflow_dispatch:
 
 permissions:
@@ -25,9 +22,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
 
       - name: Install Android 37 SDK
         run: |
