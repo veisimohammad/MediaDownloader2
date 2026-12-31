@@ -39,7 +39,6 @@ jobs:
 
       - name: Run unit tests
         id: tests
-        continue-on-error: true
         run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Build Debug APK
