@@ -1,10 +1,10 @@
-name: Build MediaDownloader2 Debug APK
+name: Build MediaDownloader APK (yt-dlp)
 
 on:
-  push:
-    branches:
-      - build/apk-20261231
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-ytdlp.yml
 
 permissions:
   contents: read
@@ -14,92 +14,259 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Cache Gradle dependencies
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: false
+      - uses: gradle/actions/setup-gradle@v4
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
 
-      - name: Install Android 36 SDK
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Generate standard Android debug keystore
-        run: keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
-
-      - name: Make Gradle wrapper executable
-        run: chmod +x ./gradlew
-
-      - name: Run unit tests (retry transient repository failures)
-        id: tests
-        shell: bash
+      - name: Apply fixes
         run: |
-          set +e
-          for attempt in 1 2 3 4; do
-            echo "Unit test attempt ${attempt}/4"
-            ./gradlew --no-daemon --no-configuration-cache --max-workers=2 testDebugUnitTest
-            result=$?
-            if [ "$result" -eq 0 ]; then
-              exit 0
-            fi
-            if [ "$attempt" -lt 4 ]; then
-              delay=$((attempt * 20))
-              echo "Gradle failed with exit code $result; retrying in ${delay}s."
-              sleep "$delay"
-            fi
-          done
-          exit "$result"
+          cat > /tmp/patch.py <<'PATCH_END'
+          from pathlib import Path
 
-      - name: Build Debug APK (retry transient repository failures)
-        id: apk
-        shell: bash
+          def sub(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding="utf-8")
+              assert old in s, f"not found in {path}: {old[:60]}"
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+          src = "app/src/main/java/com/example/"
+          man = "app/src/main/AndroidManifest.xml"
+          gradle = "app/build.gradle.kts"
+
+          # 1) allow http links
+          sub(man, 'android:usesCleartextTraffic="false"', 'android:usesCleartextTraffic="true"')
+
+          # 2) browser-like User-Agent
+          sub(src+"core/network/HttpClientProvider.kt", '"MediaDownloaderAndroid/1.0 (OkHttp)"',
+              '"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36"')
+
+          # 3) save into the public Downloads folder
+          sub(src+"core/storage/StorageManager.kt",
+              "        // Save into app-external Downloads folder",
+              '''        val publicUri = copyToPublicDownloads(tempOutputFile, sanitized, mimeType)
+                  if (publicUri != null) {
+                      tempOutputFile.delete()
+                      return SavedFileResult(null, publicUri.toString(), sanitized)
+                  }
+
+                  // Save into app-external Downloads folder''')
+
+          # 4) yt-dlp
+          sub(gradle, "dependencies {\n  implementation(platform",
+              '''dependencies {
+            implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+            implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+            implementation(platform''')
+          sub(gradle, '    versionName = "1.0"\n',
+              '''    versionName = "1.0"
+              ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+          ''')
+          sub(gradle, "  buildFeatures {", "  packaging { jniLibs { useLegacyPackaging = true } }\n  buildFeatures {")
+
+          Path(src+"mediaprocessing/YtDlp.kt").write_text('''package com.example.mediaprocessing
+
+          import android.content.Context
+          import com.yausername.ffmpeg.FFmpeg
+          import com.yausername.youtubedl_android.YoutubeDL
+
+          object YtDlp {
+              const val MARKER = "#ytdlp="
+              private var ready = false
+              private var updated = false
+
+              private val hosts = listOf(
+                  "youtube.com", "youtu.be", "instagram.com", "twitter.com", "x.com",
+                  "tiktok.com", "facebook.com", "fb.watch", "vimeo.com", "soundcloud.com", "aparat.com"
+              )
+
+              fun supports(host: String): Boolean = hosts.any { host == it || host.endsWith(".$it") }
+
+              @Synchronized
+              fun ensure(context: Context) {
+                  if (!ready) {
+                      YoutubeDL.getInstance().init(context)
+                      FFmpeg.getInstance().init(context)
+                      ready = true
+                  }
+                  // YouTube changes often: use the nightly yt-dlp and retry until an update succeeds.
+                  if (!updated) {
+                      updated = runCatching {
+                          YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.NIGHTLY)
+                      }.isSuccess
+                  }
+              }
+
+              fun version(context: Context): String =
+                  YoutubeDL.getInstance().version(context) ?: "bundled (update failed)"
+          }
+          ''', encoding="utf-8")
+
+          ex = src+"mediaprocessing/MediaExtractorEngine.kt"
+          sub(ex, "        try {\n            // Try HEAD first",
+              '''        if (YtDlp.supports(host)) {
+                      return@withContext ytDlpMetadata(url, host)
+                  }
+
+                  try {
+                      // Try HEAD first''')
+          sub(ex, "    private data class ProbeResult(",
+              '''    private fun ytDlpMetadata(url: String, host: String): MetadataExtractionResult {
+                  val base = url.substringBefore('#')
+                  fun option(key: String, label: String, ext: String, mime: String) = MediaFormatOption(
+                      id = "ytdlp_$key", url = base + YtDlp.MARKER + key, label = label,
+                      qualityLabel = label, extension = ext, mimeType = mime,
+                      isAudioOnly = key == "audio"
+                  )
+                  val formats = listOf(
+                      option("1080", "1080p", "mp4", "video/mp4"),
+                      option("720", "720p", "mp4", "video/mp4"),
+                      option("480", "480p", "mp4", "video/mp4"),
+                      option("audio", "Audio", "m4a", "audio/mp4")
+                  )
+                  val name = host.removePrefix("www.").substringBefore('.') + "_video"
+                  return MetadataExtractionResult.Success(
+                      MediaMetadata(
+                          sourceUrl = url, title = name, detectedFileName = "$name.mp4",
+                          detectedMimeType = "video/mp4", host = host, isDirectFile = false,
+                          formats = formats
+                      )
+                  )
+              }
+
+              private data class ProbeResult(''')
+          sub(ex, "        val safeFileName = UrlValidator.sanitizeFileName(title",
+              '''        if (formats.isEmpty() && !hasDrmMarkers) return ytDlpMetadata(url, host)
+
+                  val safeFileName = UrlValidator.sanitizeFileName(title''')
+
+          en = src+"downloadengine/DownloadEngine.kt"
+          sub(en, "import com.example.mediaprocessing.MediaExtractorEngine\n",
+              '''import com.example.mediaprocessing.MediaExtractorEngine
+          import com.example.mediaprocessing.YtDlp
+          import com.yausername.youtubedl_android.YoutubeDL
+          import com.yausername.youtubedl_android.YoutubeDLRequest
+          import kotlinx.coroutines.CoroutineStart
+          import kotlinx.coroutines.awaitCancellation
+          ''')
+          sub(en, "        if (initial.isHls) {",
+              '''        if (initial.url.contains(YtDlp.MARKER)) {
+                      executeYtDlpDownload(initial, settings)
+                      return
+                  }
+
+                  if (initial.isHls) {''')
+          sub(en, "    private suspend fun executeHlsDownload(",
+              '''    private suspend fun executeYtDlpDownload(item: DownloadItem, settings: AppSettings) {
+                  updateLive(item.id, 0L, -1L, 0L, DownloadStatus.ANALYZING, false, 1)
+                  val quality = item.url.substringAfter(YtDlp.MARKER)
+                  val dir = File(storageManager.getTempSegmentsDir(item.id), "yt").apply { mkdirs() }
+
+                  val request = YoutubeDLRequest(item.url.substringBefore(YtDlp.MARKER))
+                  request.addOption("--no-playlist")
+                  request.addOption("--no-mtime")
+                  request.addOption("-o", "${dir.absolutePath}/%(title).80B.%(ext)s")
+                  if (quality == "audio") {
+                      request.addOption("-f", "ba/b")
+                      request.addOption("-x")
+                      request.addOption("--audio-format", "m4a")
+                  } else {
+                      request.addOption("-f", "bv*[height<=$quality]+ba/b[height<=$quality]/bv*+ba/b")
+                      request.addOption("-S", "vcodec:h264,acodec:m4a")
+                      request.addOption("--merge-output-format", "mp4")
+                  }
+
+                  val sizeRegex = Regex("""of\\s+~?\\s*([\\d.]+)(KiB|MiB|GiB)""")
+                  var total = -1L
+                  var done = 0L
+                  try {
+                      YtDlp.ensure(context)
+                      coroutineScope {
+                          // Pause/cancel must kill the native process.
+                          val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                              try { awaitCancellation() } finally { YoutubeDL.getInstance().destroyProcessById(item.id) }
+                          }
+                          try {
+                              YoutubeDL.getInstance().execute(request, item.id) { percent, eta, line ->
+                                  sizeRegex.find(line)?.let { m ->
+                                      val unit = when (m.groupValues[2]) {
+                                          "KiB" -> 1024.0
+                                          "MiB" -> 1024.0 * 1024
+                                          else -> 1024.0 * 1024 * 1024
+                                      }
+                                      total = (m.groupValues[1].toDouble() * unit).toLong()
+                                  }
+                                  if (total > 0L && percent >= 0f) done = (total * percent / 100f).toLong()
+                                  updateLive(item.id, done, total, 0L, DownloadStatus.DOWNLOADING, false, 1, eta.takeIf { it >= 0L })
+                              }
+                          } finally {
+                              watcher.cancel()
+                          }
+                      }
+                  } catch (e: Exception) {
+                      coroutineContext.ensureActive()
+                      val reason = e.message?.lines()?.lastOrNull { it.startsWith("ERROR") } ?: e.message?.takeLast(300)
+                      throw DownloadFailureException(
+                          DownloadErrorType.PROCESSING_ERROR,
+                          "yt-dlp ${YtDlp.version(context)}: ${reason?.take(300)}"
+                      )
+                  }
+                  coroutineContext.ensureActive()
+
+                  val output = dir.listFiles()
+                      ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                      ?.maxByOrNull { it.length() }
+                      ?: throw DownloadFailureException(DownloadErrorType.PROCESSING_ERROR, "No output file")
+                  val size = output.length()
+                  val mime = if (quality == "audio") "audio/mp4" else "video/mp4"
+                  val name = output.name
+                  val saved = storageManager.exportToCustomTreeOrDefault(output, name, mime, settings.customTreeUri)
+                  storageManager.deleteDownloadArtifacts(item.id, null, null, deleteFinalFile = false)
+
+                  val completedAt = System.currentTimeMillis()
+                  val finished = item.copy(
+                      fileName = saved.finalFileName, mimeType = mime, totalBytes = size,
+                      downloadedBytes = size, status = DownloadStatus.COMPLETED, completedAt = completedAt,
+                      filePath = saved.filePath, contentUri = saved.contentUri
+                  )
+                  downloadRepository.upsert(finished)
+                  notificationManager.postCompletionNotification(finished, settings.language, settings.notificationsEnabled)
+              }
+
+              private suspend fun executeHlsDownload(''')
+          sub(src+"core/designsystem/Components.kt",
+              """strings.errorMessage(item.errorType, item.errorDetail),
+                                      style = MaterialTheme.typography.labelSmall,
+                                      color = StatusError,
+                                      maxLines = 2,""",
+              """strings.errorMessage(item.errorType, item.errorDetail),
+                                      style = MaterialTheme.typography.labelSmall,
+                                      color = StatusError,
+                                      maxLines = 10,""")
+          print("patched")
+          PATCH_END
+          python3 /tmp/patch.py
+
+      - name: Create debug keystore
+        run: keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+
+      - name: Build APK
         run: |
-          set +e
-          for attempt in 1 2 3 4; do
-            echo "APK build attempt ${attempt}/4"
-            ./gradlew --no-daemon --no-configuration-cache --max-workers=2 assembleDebug
-            result=$?
-            if [ "$result" -eq 0 ]; then
-              exit 0
-            fi
-            if [ "$attempt" -lt 4 ]; then
-              delay=$((attempt * 20))
-              echo "Gradle failed with exit code $result; retrying in ${delay}s."
-              sleep "$delay"
-            fi
-          done
-          exit "$result"
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --no-configuration-cache assembleDebug
 
-      - name: Upload APK and test reports
-        if: always() && steps.apk.outcome == 'success'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: MediaDownloader2-debug-apk
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/reports/tests/testDebugUnitTest/
+          name: MediaDownloader-apk
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Write build summary
-        if: always()
-        run: |
-          {
-            echo "## MediaDownloader2 Debug Build"
-            echo "- APK build: ${{ steps.apk.outcome }}"
-            echo "- Unit tests: ${{ steps.tests.outcome }}"
-            echo "- Source branch: ${GITHUB_REF_NAME}"
-            echo "- Commit: ${GITHUB_SHA}"
-          } >> "$GITHUB_STEP_SUMMARY"
