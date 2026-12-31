@@ -434,7 +434,7 @@ class MediaExtractorEngine(
             }
 
         private fun isEncryptionKeyTag(line: String): Boolean {
-            val method = Regex("""(?:^|,)\\s*METHOD\\s*=\\s*([^,\\s]+)""", RegexOption.IGNORE_CASE)
+            val method = Regex("""METHOD\s*=\s*([^,\s]+)""", RegexOption.IGNORE_CASE)
                 .find(line)?.groupValues?.getOrNull(1)
                 ?: return true // Treat malformed key declarations as encrypted.
             return !method.equals("NONE", ignoreCase = true)
